@@ -718,7 +718,11 @@ impl App {
             self.emit_pane_updated(update.ws_idx, update.pane_id);
         }
 
-        if update.previous_agent_label != update.agent_label || update.agent_released {
+        // A new session is a new agent instance; plugins can't hook pane.updated.
+        if update.previous_agent_label != update.agent_label
+            || update.agent_released
+            || update.agent_session_changed
+        {
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneAgentDetected,
                 data: crate::api::schema::EventData::PaneAgentDetected {
@@ -2156,6 +2160,48 @@ mod tests {
                 }
             )));
         }
+    }
+
+    #[test]
+    fn session_switch_emits_pane_updated_and_agent_detected() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            event_hub.clone(),
+        );
+        let workspace = crate::workspace::Workspace::test_new("session-switch");
+        let pane_id = workspace.tabs[0].root_pane;
+        let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let mut report = |seq, session: &str| {
+            app.handle_internal_event(AppEvent::AgentSessionReported {
+                pane_id,
+                source: "herdr:claude".into(),
+                agent_label: "claude".into(),
+                seq: Some(seq),
+                session_ref: crate::agent_resume::AgentSessionRef::id(session),
+                session_start_source: Some("clear".into()),
+            });
+        };
+        report(1, "old-session");
+        let before = event_hub.events_after(0).len();
+        report(2, "new-session");
+
+        let events = event_hub.events_after(0);
+        let new = &events[before..];
+        let emitted = |kind| new.iter().any(|(_, event)| event.event == kind);
+        assert!(emitted(crate::api::schema::EventKind::PaneUpdated));
+        assert!(emitted(crate::api::schema::EventKind::PaneAgentDetected));
     }
 
     #[test]
