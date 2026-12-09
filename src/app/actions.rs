@@ -178,6 +178,7 @@ pub struct PaneStateUpdate {
     pub seen: bool,
     pub presentation: crate::terminal::EffectivePresentation,
     pub agent_name_changed: bool,
+    pub agent_session_changed: bool,
     pub agent_released: bool,
     pub agent_release_status: Option<crate::api::schema::AgentStatus>,
     pub suppress_completion: bool,
@@ -321,6 +322,7 @@ impl AppState {
                     seen,
                     presentation: change.presentation.clone(),
                     agent_name_changed: false,
+                    agent_session_changed: mutation.session_ref_changed,
                     agent_released: false,
                     agent_release_status: None,
                     suppress_completion: false,
@@ -1749,8 +1751,10 @@ impl AppState {
             let managed_changed = terminal.reconcile_managed_agent_at(now, false);
             let suppress_acquisition_completion = terminal.finish_agent_process_acquisition();
             let agent_name_changed = terminal.agent_name != previous_agent_name;
+            // A session change alone still publishes, so `pane.updated` carries it.
             let unchanged_change = (mutation.agent_released
                 || agent_name_changed
+                || mutation.session_ref_changed
                 || (completion_reset && had_completion))
                 .then(|| terminal.unchanged_effective_state_change_at(now));
             (
@@ -1770,6 +1774,7 @@ impl AppState {
             self.mark_session_dirty();
         }
         let agent_released = mutation.agent_released;
+        let agent_session_changed = mutation.session_ref_changed;
         let change = mutation.effective_state_change.or(unchanged_change)?;
         let suppress_completion = force_suppress_completion
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
@@ -1805,6 +1810,7 @@ impl AppState {
             seen,
             presentation: change.presentation.clone(),
             agent_name_changed,
+            agent_session_changed,
             agent_released,
             agent_release_status: agent_released.then(|| pane_agent_status(change.state, seen)),
             suppress_completion,
@@ -3322,6 +3328,40 @@ mod tests {
     }
 
     #[test]
+    fn session_replacement_without_completion_publishes_session_change() {
+        let mut app = app_with_workspaces(&["active"]);
+        let pane_id = app.workspaces[0].tabs[0].root_pane;
+        let report = |app: &mut AppState, seq, session: &str| {
+            app.handle_app_event(AppEvent::AgentSessionReported {
+                pane_id,
+                source: "herdr:claude".into(),
+                agent_label: "claude".into(),
+                seq: Some(seq),
+                session_ref: crate::agent_resume::AgentSessionRef::id(session),
+                session_start_source: Some("clear".into()),
+            })
+        };
+        report(&mut app, 1, "old-session");
+        // Detected and idle, but no completion pending.
+        app.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: Instant::now(),
+        });
+        let updates = report(&mut app, 2, "new-session");
+        assert!(
+            updates.iter().any(|u| u.agent_session_changed),
+            "a session change alone must publish an update: {updates:?}"
+        );
+        let unchanged = report(&mut app, 3, "new-session");
+        assert!(!unchanged.iter().any(|u| u.agent_session_changed));
+    }
+
+    #[test]
     fn completion_guard_idle_session_replacement_clears_seen_and_pending_delivery() {
         let mut app = app_with_workspaces(&["active", "background"]);
         app.active = Some(0);
@@ -4078,7 +4118,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_custom_session_ref_only_update_marks_session_dirty_without_visible_update() {
+    fn hidden_custom_session_ref_only_update_marks_session_dirty_and_publishes_session_change() {
         let mut state = app_with_workspaces(&["active"]);
         let pane_id = *state.workspaces[0].panes.keys().next().unwrap();
         let test_dir = std::env::current_dir().unwrap();
@@ -4107,7 +4147,11 @@ mod tests {
             session_ref: crate::agent_resume::AgentSessionRef::path(second_session),
         });
 
-        assert!(second_updates.is_empty());
+        assert_eq!(second_updates.len(), 1);
+        let update = &second_updates[0];
+        assert!(update.agent_session_changed);
+        assert_eq!(update.previous_state, update.state);
+        assert_eq!(update.previous_agent_label, update.agent_label);
         assert!(state.session_dirty);
     }
 
