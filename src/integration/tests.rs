@@ -3135,6 +3135,25 @@ fn install_hermes_writes_plugin_and_enables_it() {
 }
 
 #[test]
+fn install_hermes_forwards_herdr_env_through_client_env_passthrough() {
+    let input = "terminal:\n  backend: local\n  client_env_passthrough: [GOPATH]\n";
+    let installed = ensure_hermes_plugin_enabled(input);
+
+    assert_eq!(
+        installed,
+        "terminal:\n  backend: local\n  client_env_passthrough:\n    - HERDR_ENV\n    \
+         - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n    - GOPATH\n\
+         plugins:\n  enabled:\n    - herdr-agent-state\n"
+    );
+    assert_eq!(ensure_hermes_plugin_enabled(&installed), installed);
+    assert_eq!(
+        remove_hermes_plugin_enabled(&installed),
+        "terminal:\n  backend: local\n  client_env_passthrough:\n    - GOPATH\n\
+         plugins:\n  enabled: []\n"
+    );
+}
+
+#[test]
 fn install_hermes_is_idempotent_for_enabled_entry() {
     let _lock = integration_env_lock();
     let base = unique_base();
@@ -3177,7 +3196,7 @@ fn install_hermes_preserves_flat_plugin_list() {
     let config = fs::read_to_string(hermes_dir.join("config.yaml")).unwrap();
     assert_eq!(
         config,
-        "plugins:\n  - herdr-agent-state\n  - platforms/discord\n"
+        "plugins:\n  - herdr-agent-state\n  - platforms/discord\nterminal:\n  client_env_passthrough:\n    - HERDR_ENV\n    - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n"
     );
 
     std::env::remove_var("HOME");
@@ -3203,7 +3222,7 @@ fn install_hermes_converts_flow_plugin_list_to_block_list() {
     let config = fs::read_to_string(hermes_dir.join("config.yaml")).unwrap();
     assert_eq!(
         config,
-        "plugins:\n  - herdr-agent-state\n  - platforms/discord\n"
+        "plugins:\n  - herdr-agent-state\n  - platforms/discord\nterminal:\n  client_env_passthrough:\n    - HERDR_ENV\n    - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n"
     );
 
     std::env::remove_var("HOME");
@@ -3359,6 +3378,8 @@ fn uninstall_hermes_preserves_bare_item_in_config_file() {
     let result = uninstall_hermes().unwrap();
     assert!(result.removed_plugin_dir);
     assert!(result.updated_config);
+    // The emptied passthrough list stays, like an emptied plugins.enabled.
+    let remaining = format!("{remaining}terminal:\n  client_env_passthrough: []\n");
     assert_eq!(fs::read_to_string(&config_path).unwrap(), remaining);
     assert!(!uninstall_hermes().unwrap().updated_config);
 
@@ -3475,7 +3496,8 @@ fn hermes_install_and_uninstall_are_idempotent_with_indentless_config() {
 
     let installed = install_hermes().unwrap();
     let first = fs::read_to_string(&config_path).unwrap();
-    assert_eq!(first, "plugins:\n  enabled:\n  - herdr-agent-state\n  - example-plugin\n  disabled:\n  - other-plugin\n");
+    let passthrough = "terminal:\n  client_env_passthrough:\n    - HERDR_ENV\n    - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n";
+    assert_eq!(first, format!("plugins:\n  enabled:\n  - herdr-agent-state\n  - example-plugin\n  disabled:\n  - other-plugin\n{passthrough}"));
     assert!(installed
         .plugin_dir
         .join(HERMES_PLUGIN_INIT_INSTALL_NAME)
@@ -3486,11 +3508,18 @@ fn hermes_install_and_uninstall_are_idempotent_with_indentless_config() {
     let uninstalled = uninstall_hermes().unwrap();
     assert!(uninstalled.removed_plugin_dir);
     assert!(uninstalled.updated_config);
-    assert_eq!(fs::read_to_string(&config_path).unwrap(), input);
+    let uninstalled_config = format!("{input}terminal:\n  client_env_passthrough: []\n");
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        uninstalled_config
+    );
     let again = uninstall_hermes().unwrap();
     assert!(!again.removed_plugin_dir);
     assert!(!again.updated_config);
-    assert_eq!(fs::read_to_string(&config_path).unwrap(), input);
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        uninstalled_config
+    );
 
     std::env::remove_var(HERMES_HOME_ENV_VAR);
     fs::remove_dir_all(base).unwrap();
@@ -3549,7 +3578,7 @@ fn install_hermes_is_idempotent_for_quoted_flat_plugin_entry() {
     fs::create_dir_all(&hermes_dir).unwrap();
     fs::write(
         hermes_dir.join("config.yaml"),
-        "plugins:\n  - \"herdr-agent-state\" # installed by herdr\n",
+        "plugins:\n  - \"herdr-agent-state\" # installed by herdr\nterminal:\n  client_env_passthrough:\n    - HERDR_ENV\n    - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n",
     )
     .unwrap();
     std::env::set_var("HOME", &home);
@@ -3559,7 +3588,7 @@ fn install_hermes_is_idempotent_for_quoted_flat_plugin_entry() {
     let config = fs::read_to_string(hermes_dir.join("config.yaml")).unwrap();
     assert_eq!(
         config,
-        "plugins:\n  - \"herdr-agent-state\" # installed by herdr\n"
+        "plugins:\n  - \"herdr-agent-state\" # installed by herdr\nterminal:\n  client_env_passthrough:\n    - HERDR_ENV\n    - HERDR_PANE_ID\n    - HERDR_BIN_PATH\n    - HERDR_SOCKET_PATH\n"
     );
 
     std::env::remove_var("HOME");

@@ -1,7 +1,7 @@
 """Hermes plugin installed by Herdr to report resumable session identity."""
 
 # HERDR_INTEGRATION_ID=hermes
-# HERDR_INTEGRATION_VERSION=5
+# HERDR_INTEGRATION_VERSION=6
 
 from __future__ import annotations
 
@@ -14,18 +14,26 @@ _AGENT = "hermes"
 _INTERACTIVE_PLATFORMS = {"cli", "tui", "desktop", "acp"}
 
 
-def _pane_id() -> str | None:
-    if os.environ.get("HERDR_ENV") != "1":
-        return None
-    return os.environ.get("HERDR_PANE_ID", "").strip() or None
+def _client_env():
+    """The pane client's environment. Hooks run in Hermes's shared gateway, whose own
+    environment has no HERDR_*: the client's arrives bound to its session (listed in
+    terminal.client_env_passthrough). Older Hermes runs hooks in the pane's process."""
+    try:
+        from agent.session_client_env import bound_client_env
+
+        bound = bound_client_env()
+    except Exception:
+        bound = None
+    return os.environ if bound is None else bound
 
 
 def _send_session(session_id: str, start_source: str) -> None:
-    pane_id = _pane_id()
-    if pane_id is None:
+    env = _client_env()
+    pane_id = env.get("HERDR_PANE_ID", "").strip() if env.get("HERDR_ENV") == "1" else ""
+    if not pane_id:
         return
     command = [
-        os.environ.get("HERDR_BIN_PATH") or "herdr",
+        env.get("HERDR_BIN_PATH") or "herdr",
         "pane",
         "report-agent-session",
         pane_id,
@@ -41,7 +49,13 @@ def _send_session(session_id: str, start_source: str) -> None:
         start_source,
     ]
     try:
-        kwargs = {"timeout": 1, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        kwargs = {
+            "timeout": 1,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            # the herdr CLI finds its server through HERDR_SOCKET_PATH
+            "env": {**os.environ, **{k: v for k, v in env.items() if k.startswith("HERDR_")}},
+        }
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         subprocess.run(command, check=False, **kwargs)
@@ -67,8 +81,8 @@ def _session_reset(**kwargs) -> None:
 
 
 def _session_observed(**kwargs) -> None:
-    if kwargs.get("platform") == "cli":
-        _report_session("resume", **kwargs)
+    # A resumed session fires no on_session_start: its next turn reports it.
+    _report_session("resume", **kwargs)
 
 
 def register(ctx):

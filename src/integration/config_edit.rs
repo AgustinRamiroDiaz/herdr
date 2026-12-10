@@ -391,21 +391,58 @@ pub(crate) fn is_matching_command_hook(hook: &Value, command: &str) -> bool {
         && hook.get("command").and_then(Value::as_str) == Some(command)
 }
 
+/// `HERDR_*` names the gateway-hosted plugin needs from the pane's client. Hermes runs
+/// hooks in a shared gateway whose own environment has none of them, and forwards a
+/// client's variables to its session only when `terminal.client_env_passthrough` lists them.
+const HERMES_CLIENT_ENV_PASSTHROUGH: [&str; 4] = [
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_BIN_PATH",
+    "HERDR_SOCKET_PATH",
+];
+
 pub(crate) fn ensure_hermes_plugin_enabled(content: &str) -> String {
-    update_hermes_enabled_plugin(content, true)
+    update_hermes_config(content, true)
 }
 
 pub(crate) fn remove_hermes_plugin_enabled(content: &str) -> String {
-    update_hermes_enabled_plugin(content, false)
+    update_hermes_config(content, false)
 }
 
-/// Edits supported flat `plugins` and mapped `plugins.enabled` sequences.
-/// Unrelated sibling entries and comments are retained, and repeating the same
-/// enable or disable operation leaves the result unchanged.
+fn update_hermes_config(content: &str, install: bool) -> String {
+    // Each name is inserted first, so reverse to keep the declared order.
+    HERMES_CLIENT_ENV_PASSTHROUGH.iter().rev().fold(
+        update_hermes_enabled_plugin(content, install),
+        |config, name| {
+            update_yaml_list_item(&config, "terminal", "client_env_passthrough", name, install)
+        },
+    )
+}
+
 pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> String {
+    update_yaml_list_item(
+        content,
+        "plugins",
+        "enabled",
+        HERMES_PLUGIN_INSTALL_NAME,
+        enabled,
+    )
+}
+
+/// Adds or removes `item` in the top-level `parent.child` sequence, also accepting a
+/// flat `parent` sequence (Hermes's legacy `plugins: [...]`).
+/// Unrelated sibling entries and comments are retained, and repeating the same
+/// add or remove operation leaves the result unchanged.
+fn update_yaml_list_item(
+    content: &str,
+    parent: &str,
+    child: &str,
+    item: &str,
+    enabled: bool,
+) -> String {
     let trailing_newline = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
-    let Some(plugins_index) = top_level_yaml_key_index(&lines, "plugins") else {
+    let Some(parent_index) = top_level_yaml_key_index(&lines, parent) else {
         if !enabled {
             return content.to_string();
         }
@@ -413,14 +450,13 @@ pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> Stri
         if !result.is_empty() {
             result.push('\n');
         }
-        result.push_str("plugins:\n  enabled:\n    - herdr-agent-state\n");
+        result.push_str(&format!("{parent}:\n  {child}:\n    - {item}\n"));
         return result;
     };
 
-    let plugins_end =
-        next_top_level_yaml_key_index(&lines, plugins_index + 1).unwrap_or(lines.len());
+    let parent_end = next_top_level_yaml_key_index(&lines, parent_index + 1).unwrap_or(lines.len());
     let first_child =
-        (plugins_index + 1..plugins_end).find(|&index| yaml_indent(&lines[index]).is_some());
+        (parent_index + 1..parent_end).find(|&index| yaml_indent(&lines[index]).is_some());
     // A list under disabled (or another mapping member) is not the flat plugins
     // list. Classify the owner's first child before looking for sequence items.
     let flat_sequence =
@@ -431,42 +467,35 @@ pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> Stri
         .unwrap_or(2);
     let enabled_index = (!flat_sequence)
         .then(|| {
-            (plugins_index + 1..plugins_end)
-                .find(|&index| yaml_key_at_indent(&lines[index], mapping_indent) == Some("enabled"))
+            (parent_index + 1..parent_end)
+                .find(|&index| yaml_key_at_indent(&lines[index], mapping_indent) == Some(child))
         })
         .flatten();
-    let plugins_flow = yaml_key_value_at_indent(&lines[plugins_index], 0, "plugins")
+    let parent_flow = yaml_key_value_at_indent(&lines[parent_index], 0, parent)
         .and_then(yaml_flow_sequence_items);
 
     let (key_index, key_indent, key, flow_items) = if let Some(index) = enabled_index {
-        let items = yaml_key_value_at_indent(&lines[index], mapping_indent, "enabled")
+        let items = yaml_key_value_at_indent(&lines[index], mapping_indent, child)
             .and_then(yaml_flow_sequence_items);
-        (index, mapping_indent, "enabled", items)
-    } else if flat_sequence || plugins_flow.is_some() {
-        (plugins_index, 0, "plugins", plugins_flow)
+        (index, mapping_indent, child, items)
+    } else if flat_sequence || parent_flow.is_some() {
+        (parent_index, 0, parent, parent_flow)
     } else {
         if enabled {
             let indent = " ".repeat(mapping_indent);
-            lines.insert(plugins_index + 1, format!("{indent}enabled:"));
-            lines.insert(
-                plugins_index + 2,
-                format!("{indent}  - {HERMES_PLUGIN_INSTALL_NAME}"),
-            );
+            lines.insert(parent_index + 1, format!("{indent}{child}:"));
+            lines.insert(parent_index + 2, format!("{indent}  - {item}"));
             return join_yaml_lines(lines, trailing_newline);
         }
         return content.to_string();
     };
 
     if let Some(mut items) = flow_items {
-        let contains_plugin = items
-            .iter()
-            .any(|item| yaml_scalar_value(item) == HERMES_PLUGIN_INSTALL_NAME);
+        let contains_plugin = items.iter().any(|entry| yaml_scalar_value(entry) == item);
         match (enabled, contains_plugin) {
             (true, true) | (false, false) => return content.to_string(),
-            (true, false) => items.insert(0, HERMES_PLUGIN_INSTALL_NAME.to_string()),
-            (false, true) => {
-                items.retain(|item| yaml_scalar_value(item) != HERMES_PLUGIN_INSTALL_NAME)
-            }
+            (true, false) => items.insert(0, item.to_string()),
+            (false, true) => items.retain(|entry| yaml_scalar_value(entry) != item),
         }
         let comment = yaml_inline_comment(&lines[key_index]);
         let header = strip_yaml_inline_comment(&lines[key_index]).trim_end();
@@ -478,16 +507,12 @@ pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> Stri
         // Only the header belongs to a flow sequence. Keep following comments.
         lines.splice(key_index..key_index + 1, replacement);
     } else {
-        let sequence = YamlBlockSequence::new(&lines, key_index, key_indent, plugins_end);
+        let sequence = YamlBlockSequence::new(&lines, key_index, key_indent, parent_end);
         let matches: Vec<_> = sequence
             .items
             .iter()
-            .filter(|item| {
-                yaml_list_item_matches_at_indent(
-                    &lines[(*item).clone()],
-                    sequence.indent,
-                    HERMES_PLUGIN_INSTALL_NAME,
-                )
+            .filter(|range| {
+                yaml_list_item_matches_at_indent(&lines[(*range).clone()], sequence.indent, item)
             })
             .cloned()
             .collect();
@@ -495,10 +520,7 @@ pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> Stri
             (true, false) | (false, true) => return content.to_string(),
             (true, true) => lines.insert(
                 key_index + 1,
-                format!(
-                    "{}- {HERMES_PLUGIN_INSTALL_NAME}",
-                    " ".repeat(sequence.indent)
-                ),
+                format!("{}- {item}", " ".repeat(sequence.indent)),
             ),
             (false, false) => {
                 // Preserve both node properties and the sequence type, so aliases
@@ -515,8 +537,8 @@ pub(crate) fn update_hermes_enabled_plugin(content: &str, enabled: bool) -> Stri
                         yaml_inline_comment(&lines[key_index]),
                     );
                 }
-                for item in matches.into_iter().rev() {
-                    for index in item.rev() {
+                for range in matches.into_iter().rev() {
+                    for index in range.rev() {
                         // Remove the indicator and scalar, retaining standalone
                         // comments and blank lines surrounding the matched item.
                         if yaml_indent(&lines[index]).is_some() {
