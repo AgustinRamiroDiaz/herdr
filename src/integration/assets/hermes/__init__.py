@@ -1,7 +1,7 @@
 """Hermes plugin installed by Herdr to report resumable session identity."""
 
 # HERDR_INTEGRATION_ID=hermes
-# HERDR_INTEGRATION_VERSION=6
+# HERDR_INTEGRATION_VERSION=7
 
 from __future__ import annotations
 
@@ -27,6 +27,18 @@ def _client_env():
     return os.environ if bound is None else bound
 
 
+def _profile_args() -> list[str]:
+    """`-p <name>` when the session belongs to a named profile. Sessions live in their
+    profile's store, so restoring with a bare `hermes --resume` finds nothing there."""
+    try:
+        from hermes_constants import get_hermes_home, profile_name_for_home
+
+        name = profile_name_for_home(get_hermes_home())
+    except Exception:
+        return []
+    return ["-p", name] if name and name != "default" else []
+
+
 def _send_session(session_id: str, start_source: str) -> None:
     env = _client_env()
     pane_id = env.get("HERDR_PANE_ID", "").strip() if env.get("HERDR_ENV") == "1" else ""
@@ -47,6 +59,11 @@ def _send_session(session_id: str, start_source: str) -> None:
         session_id,
         "--session-start-source",
         start_source,
+        "--",
+        "hermes",
+        *_profile_args(),
+        "--resume",
+        session_id,
     ]
     try:
         kwargs = {
